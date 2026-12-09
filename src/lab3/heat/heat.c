@@ -5,6 +5,7 @@
 #include <string.h>
 #include <time.h>
 #include <omp.h>
+#include <mpi.h>
 
 #include "colormap.h"
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -44,28 +45,29 @@ static void init(unsigned int source_x, unsigned int source_y, float * matrix) {
 }
 
 
-static void step(unsigned int source_x, unsigned int source_y, const float * current, float * next) {
+static void step(unsigned int source_x, unsigned int source_y, unsigned inicioFila, unsigned filaLocal, const float * current, float * next) {
 
-	for (unsigned int y = 1; y < N-1; ++y) {
-		for (unsigned int x = 1; x < N-1; ++x) {
-			if ((y == source_y) && (x == source_x)) {
-				continue;
-			}
-			next[idx(x, y, N)] = (current[idx(x, y-1, N)] +
-			current[idx(x-1, y, N)] +
-			current[idx(x+1, y, N)] +
-			current[idx(x, y+1, N)]) / 4.0f;
-		}
+	for (unsigned int y = 1; y <= filaLocal; ++y) {
+	    unsigned gY = inicioFila + (y - 1);
+		if (gY == 0 || gY == N-1) continue;
+
+  		for (unsigned int x = 1; x < N-1; ++x) {
+ 			if ((gY == source_y) && (x == source_x)) continue;
+ 			next[idx(x, y, N)] = (current[idx(x, y-1, N)] + current[idx(x-1, y, N)] + current[idx(x+1, y, N)] + current[idx(x, y+1, N)]) / 4.0f;
+  		}
 	}
 }
 
 
-static float diff(const float * current, const float * next) {
+static float diff(unsigned inicioFila, unsigned filaLocal, const float * current, const float * next) {
 	float maxdiff = 0.0f;
-	for (unsigned int y = 1; y < N-1; ++y) {
-		for (unsigned int x = 1; x < N-1; ++x) {
-			maxdiff = fmaxf(maxdiff, fabsf(next[idx(x, y, N)] - current[idx(x, y, N)]));
-		}
+	for (unsigned int y = 1; y <= filaLocal; ++y) {
+		unsigned gY = inicioFila + (y - 1);
+	    if (gY == 0 || gY == N-1) continue;
+  		for (unsigned int x = 1; x < N-1; ++x) {
+ 			maxdiff = fmaxf(maxdiff, fabsf(next[idx(x, y, N)] - current[idx(x, y, N)]));
+  		}
+
 	}
 	return maxdiff;
 }
@@ -92,24 +94,46 @@ void write_png(float * current, int iter) {
 int main() {
 	size_t array_size = N * N * sizeof(float);
 
-	float * current = malloc(array_size);
-	float * next = malloc(array_size);
+	int rango, tamaño;
+	MPI_Status status;
+	MPI_Init(NULL, NULL);
+	MPI_Comm_rank(MPI_COMM_WORLD, &rango);
+	MPI_Comm_size(MPI_COMM_WORLD, &tamaño);
+
+	unsigned filaLocal = N / tamaño;
+	unsigned inicioFila = rango * filaLocal;
+	int chunk = filaLocal * N;
+
+	size_t local_size = (filaLocal + 2) * N * sizeof(float);
+	float * current = malloc(local_size);
+	float * next = malloc(local_size);
+	float * global = (rango == 0) ? malloc(array_size) : NULL;
 
 	srand(0);
 	unsigned int source_x = rand() % (N-2) + 1;
 	unsigned int source_y = rand() % (N-2) + 1;
-	printf("Heat source at (%u, %u)\n", source_x, source_y);
+	if (rango == 0) {
+		printf("Heat source at (%u, %u)\n", source_x, source_y);
+		init(source_x, source_y, global);
+	}
 
-	init(source_x, source_y, current);
-	memcpy(next, current, array_size);
+	MPI_Scatter(global, chunk, MPI_FLOAT, current + N, chunk, MPI_FLOAT, 0, MPI_COMM_WORLD);
+	memcpy(next, current, local_size);
 
-	double start = omp_get_wtime();
+	int arriba = (rango > 0) ? rango - 1 : MPI_PROC_NULL;
+	int abajo = (rango < tamaño - 1) ? rango + 1 : MPI_PROC_NULL;
+
+	double start = MPI_Wtime();
 
 	float t_diff = SOURCE_TEMP;
 	for (unsigned int it = 0; (it < MAX_ITERATIONS) && (t_diff > MIN_DELTA); ++it) {
-		step(source_x, source_y, current, next);
-		t_diff = diff(current, next);
-		if(it%(MAX_ITERATIONS/10)==0){
+		MPI_Sendrecv(current + N, N, MPI_FLOAT, arriba, 0, current + (filaLocal + 1) * N, N, MPI_FLOAT, abajo, 0, MPI_COMM_WORLD, &status);
+		MPI_Sendrecv(current + filaLocal * N, N, MPI_FLOAT, abajo, 1, current, N, MPI_FLOAT, arriba, 1, MPI_COMM_WORLD, &status);
+
+		step(source_x, source_y, inicioFila, filaLocal, current, next);
+		float local_diff = diff(inicioFila, filaLocal, current, next);
+		MPI_Allreduce(&local_diff, &t_diff, 1, MPI_FLOAT, MPI_MAX, MPI_COMM_WORLD);
+		if (rango == 0 && it % (MAX_ITERATIONS / 10) == 0) {
 			printf("%u: %f\n", it, t_diff);
 		}
 
@@ -117,13 +141,20 @@ int main() {
 		current = next;
 		next = swap;
 	}
-	double stop = omp_get_wtime();
-	printf("Computing time %f s.\n", stop-start);
+	double stop = MPI_Wtime();
+	if (rango == 0) {
+		printf("Computing time %f s.\n", stop - start);
+	}
 
-	write_png(current, MAX_ITERATIONS);
+	MPI_Gather(current + N, chunk, MPI_FLOAT, global, chunk, MPI_FLOAT, 0, MPI_COMM_WORLD);
+	if (rango == 0) {
+		write_png(global, MAX_ITERATIONS);
+		free(global);
+	}
 
 	free(current);
 	free(next);
+	MPI_Finalize();
 
 	return 0;
 }

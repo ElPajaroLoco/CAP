@@ -8,8 +8,7 @@ using namespace std;
 void init(int arr[], int n){
 //	srand((unsigned)time(0));
 	srand(0);
-	for(int i=0;i<n;i++)
-		arr[i]=rand()%1234 + 1;
+	for(int i=0;i<n;i++)    arr[i]=rand()%1234 + 1;
 }
 
 void swap(int arr[], int pos1, int pos2){
@@ -48,8 +47,10 @@ void quickSort(int arr[], int low, int high){
 	if(low < high){
 		int pivot = arr[high];
 		int pos = partition(arr, low, high, pivot);
-		
+
+		#pragma omp task shared(arr)
 		quickSort(arr, low, pos-1);
+		#pragma omp task shared(arr)
 		quickSort(arr, pos+1, high);
 	}
 }
@@ -78,7 +79,11 @@ int main(int argc, char *argv[]){
 	init(arr, n);
 
 	t1=omp_get_wtime();
-	quickSort(arr, 0 , n-1);
+	#pragma omp parallel
+	{
+	    #pragma omp single
+	    quickSort(arr, 0 , n-1);
+	}
 	t2=omp_get_wtime()-t1;
 
 	cout << "quicksort took " << t2 << " sec. to complete" << endl;
@@ -95,5 +100,5 @@ int main(int argc, char *argv[]){
 	}
 
 	delete [] arr;
-	
+
 }
